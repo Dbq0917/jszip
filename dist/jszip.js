@@ -118,7 +118,7 @@ exports.decode = function(input) {
     return output;
 };
 
-},{"./support":30,"./utils":32}],2:[function(require,module,exports){
+},{"./support":31,"./utils":33}],2:[function(require,module,exports){
 "use strict";
 
 var external = require("./external");
@@ -194,7 +194,7 @@ CompressedObject.createWorkerFrom = function (uncompressedWorker, compression, c
 
 module.exports = CompressedObject;
 
-},{"./external":6,"./stream/Crc32Probe":25,"./stream/DataLengthProbe":26,"./stream/DataWorker":27}],3:[function(require,module,exports){
+},{"./external":6,"./stream/Crc32Probe":26,"./stream/DataLengthProbe":27,"./stream/DataWorker":28}],3:[function(require,module,exports){
 "use strict";
 
 var GenericWorker = require("./stream/GenericWorker");
@@ -210,7 +210,7 @@ exports.STORE = {
 };
 exports.DEFLATE = require("./flate");
 
-},{"./flate":7,"./stream/GenericWorker":28}],4:[function(require,module,exports){
+},{"./flate":7,"./stream/GenericWorker":29}],4:[function(require,module,exports){
 "use strict";
 
 var utils = require("./utils");
@@ -289,7 +289,7 @@ module.exports = function crc32wrapper(input, crc) {
     }
 };
 
-},{"./utils":32}],5:[function(require,module,exports){
+},{"./utils":33}],5:[function(require,module,exports){
 "use strict";
 exports.base64 = false;
 exports.binary = false;
@@ -322,7 +322,7 @@ module.exports = {
     Promise: ES6Promise
 };
 
-},{"lie":37}],7:[function(require,module,exports){
+},{"lie":38}],7:[function(require,module,exports){
 "use strict";
 var USE_TYPEDARRAY = (typeof Uint8Array !== "undefined") && (typeof Uint16Array !== "undefined") && (typeof Uint32Array !== "undefined");
 
@@ -409,7 +409,380 @@ exports.uncompressWorker = function () {
     return new FlateWorker("Inflate", {});
 };
 
-},{"./stream/GenericWorker":28,"./utils":32,"pako":38}],8:[function(require,module,exports){
+},{"./stream/GenericWorker":29,"./utils":33,"pako":39}],8:[function(require,module,exports){
+"use strict";
+
+var GenericWorker = require("../stream/GenericWorker");
+var utils = require("../utils");
+var utf8 = require("../utf8");
+var crc32 = require("../crc32");
+var compressions = require("../compressions");
+var CompressedObject = require("../compressedObject");
+var ZipFileWorker = require("./ZipFileWorker");
+
+var FIXED_EPOCH = Date.UTC(1980, 0, 1, 0, 0, 0);
+var OUTPUT_CHUNK_SIZE = 256 * 1024;
+
+var nodeZlib = null;
+var nodeZlibChecked = false;
+
+function getNodeZlib() {
+    if (nodeZlibChecked) {
+        return nodeZlib;
+    }
+    nodeZlibChecked = true;
+    try {
+        var dynamicRequire = require;
+        if (typeof process !== "undefined" && process.versions && process.versions.node) {
+            nodeZlib = dynamicRequire("zlib");
+        }
+    } catch (e) {
+        nodeZlib = false;
+    }
+    return nodeZlib;
+}
+
+function toBuffer(data, binary) {
+    if (Buffer.isBuffer(data)) {
+        return data;
+    }
+    if (data instanceof Uint8Array) {
+        return Buffer.from(data.buffer, data.byteOffset, data.byteLength);
+    }
+    if (data instanceof ArrayBuffer) {
+        return Buffer.from(data);
+    }
+    if (typeof data === "string") {
+        return Buffer.from(data, binary ? "binary" : "utf8");
+    }
+    if (data === null || typeof data === "undefined") {
+        return Buffer.alloc(0);
+    }
+    return Buffer.from(String(data));
+}
+
+function copyTightBuffer(data) {
+    var source = toBuffer(data);
+    var output = Buffer.alloc(source.length);
+    source.copy(output);
+    return output;
+}
+
+function binaryStringToBuffer(value) {
+    var buffer = Buffer.alloc(value.length);
+    buffer.write(value, 0, value.length, "binary");
+    return buffer;
+}
+
+function compareUtf8(left, right) {
+    return Buffer.from(left, "utf8").compare(Buffer.from(right, "utf8"));
+}
+
+function compressRaw(raw, compression, compressionOptions) {
+    var options = compressionOptions || {};
+    var level = typeof options.level === "number" ? options.level : -1;
+    var zlib = getNodeZlib();
+    if (compression.magic === compressions.STORE.magic) {
+        return raw;
+    }
+    if (zlib) {
+        return zlib.deflateRawSync(raw, {
+            level: level === -1 ? zlib.Z_DEFAULT_COMPRESSION : level
+        });
+    }
+    return require("pako").deflateRaw(raw, {level: level || -1});
+}
+
+/**
+ * A small, deterministic generator for the common Node Buffer/Uint8Array
+ * entry path. It keeps one linear entry loop instead of constructing and
+ * scheduling a full worker chain for every file.
+ * @constructor
+ */
+function FastZipWorker(zip, options, comment) {
+    GenericWorker.call(this, "FastZipWorker");
+    this.zip = zip;
+    this.options = options || {};
+    this.zipComment = comment || this.options.comment || zip.comment || "";
+    this.zipPlatform = this.options.platform || "DOS";
+    this.encodeFileName = this.options.encodeFileName || utf8.utf8encode;
+    this.canonicalDate = this.options.reproducibleDate ?
+        new Date(this.options.reproducibleDate) :
+        new Date(FIXED_EPOCH);
+
+    this.entries = [];
+    var self = this;
+    zip.forEach(function (relativePath, file) {
+        self.entries.push({name: relativePath, file: file});
+    });
+    if (this.options.reproducible) {
+        this.entries.sort(function (left, right) {
+            return compareUtf8(left.name, right.name);
+        });
+    }
+
+    this.entriesCount = this.entries.length;
+    this.offset = 0;
+    this.dirRecords = [];
+    this.outputParts = [];
+    this.started = false;
+    this.running = false;
+    this.pauseResolvers = [];
+}
+
+utils.inherits(FastZipWorker, GenericWorker);
+
+FastZipWorker.prototype.resume = function () {
+    if (!GenericWorker.prototype.resume.call(this)) {
+        return false;
+    }
+    this.resolvePauseWaiters();
+    if (!this.started) {
+        this.started = true;
+        var self = this;
+        utils.delay(function () {
+            self.run();
+        }, [], this);
+    }
+    return true;
+};
+
+FastZipWorker.prototype.resolvePauseWaiters = function () {
+    var waiters = this.pauseResolvers;
+    this.pauseResolvers = [];
+    for (var i = 0; i < waiters.length; i += 1) {
+        waiters[i]();
+    }
+};
+
+FastZipWorker.prototype.waitIfPaused = function () {
+    var self = this;
+    if (!this.isPaused || this.isFinished) {
+        return Promise.resolve();
+    }
+    return new Promise(function (resolve) {
+        self.pauseResolvers.push(resolve);
+    });
+};
+
+FastZipWorker.prototype.emitChunk = function (data, meta) {
+    var buffer = Buffer.isBuffer(data) ? data : Buffer.from(data);
+    this.push({data: buffer, meta: meta || {}});
+    return this.waitIfPaused();
+};
+
+FastZipWorker.prototype.emitChunks = function (data, meta, start) {
+    var self = this;
+    var offset = start || 0;
+    if (offset >= data.length) {
+        return Promise.resolve();
+    }
+    var end = Math.min(offset + OUTPUT_CHUNK_SIZE, data.length);
+    return this.emitChunk(data.subarray(offset, end), meta).then(function () {
+        return self.emitChunks(data, meta, end);
+    });
+};
+
+FastZipWorker.prototype.compressionFor = function (file) {
+    var compressionName = (file.options && file.options.compression) ||
+        this.options.compression || "STORE";
+    var compression = compressions[compressionName];
+    if (!compression) {
+        throw new Error(compressionName + " is not a valid compression method !");
+    }
+    return compression;
+};
+
+FastZipWorker.prototype.compressionOptionsFor = function (file) {
+    return (file.options && file.options.compressionOptions) ||
+        this.options.compressionOptions || {};
+};
+
+FastZipWorker.prototype.bufferPayload = function (raw, compression, compressionOptions) {
+    var data = toBuffer(raw);
+    if (compression.magic === compressions.STORE.magic) {
+        return Promise.resolve({
+            data: data,
+            crc32: crc32(data),
+            uncompressedSize: data.length,
+            compressedSize: data.length
+        });
+    }
+    var compressed = copyTightBuffer(compressRaw(data, compression, compressionOptions));
+    return Promise.resolve({
+        data: compressed,
+        crc32: crc32(data),
+        uncompressedSize: data.length,
+        compressedSize: compressed.length
+    });
+};
+
+FastZipWorker.prototype.readPayload = function (entry, compression) {
+    var file = entry.file;
+    var compressionOptions = this.compressionOptionsFor(file);
+
+    if (file._data instanceof CompressedObject &&
+        file._data.compression &&
+        file._data.compression.magic === compression.magic) {
+        var compressedObject = file._data;
+        return Promise.resolve({
+            data: toBuffer(compressedObject.compressedContent),
+            crc32: compressedObject.crc32,
+            uncompressedSize: compressedObject.uncompressedSize,
+            compressedSize: compressedObject.compressedSize
+        });
+    }
+
+    if (file._data && typeof file._data.then === "function") {
+        var self = this;
+        return Promise.resolve(file._data).then(function (data) {
+            return self.bufferPayload(toBuffer(data, file._dataBinary), compression, compressionOptions);
+        });
+    }
+
+    return this.bufferPayload(toBuffer(file._data, file._dataBinary), compression, compressionOptions);
+};
+
+FastZipWorker.prototype.buildEntry = function (entry, index) {
+    var self = this;
+    var file = entry.file;
+    var compression = this.compressionFor(file);
+    var percent = this.entriesCount ? Math.round(((index + 1) * 100) / this.entriesCount) : 100;
+    var meta = {currentFile: entry.name, percent: percent};
+
+    return this.readPayload(entry, compression).then(function (payload) {
+        var metadataFile = Object.assign({}, file, {
+            date: self.canonicalDate,
+            comment: file.comment || ""
+        });
+        var streamInfo = {
+            file: metadataFile,
+            compression: compression,
+            crc32: payload.crc32,
+            compressedSize: payload.compressedSize,
+            uncompressedSize: payload.uncompressedSize
+        };
+        var parts = ZipFileWorker.generateZipParts(
+            streamInfo, false, true, self.offset, self.zipPlatform, self.encodeFileName
+        );
+        var localHeader = binaryStringToBuffer(parts.fileRecord);
+        var directoryRecord = binaryStringToBuffer(parts.dirRecord);
+        self.dirRecords.push(directoryRecord);
+
+        self.offset += localHeader.length + payload.data.length;
+        return {
+            meta: meta,
+            localHeader: localHeader,
+            directoryRecord: directoryRecord,
+            data: payload.data
+        };
+    });
+};
+
+FastZipWorker.prototype.processEntryChunked = function (entry, index) {
+    var self = this;
+    return this.buildEntry(entry, index).then(function (built) {
+        return self.emitChunk(built.localHeader, built.meta).then(function () {
+            return self.emitChunks(built.data, built.meta);
+        });
+    });
+};
+
+FastZipWorker.prototype.emitCentralDirectory = function () {
+    var self = this;
+    var centralStart = this.offset;
+    var centralLength = 0;
+    var chain = Promise.resolve();
+
+    this.dirRecords.forEach(function (record) {
+        centralLength += record.length;
+        chain = chain.then(function () {
+            return self.emitChunk(record, {currentFile: null, percent: 100});
+        });
+    });
+
+    return chain.then(function () {
+        var endRecord = ZipFileWorker.generateCentralDirectoryEnd(
+            self.dirRecords.length,
+            centralLength,
+            centralStart,
+            self.zipComment,
+            self.encodeFileName
+        );
+        return self.emitChunk(binaryStringToBuffer(endRecord), {currentFile: null, percent: 100});
+    });
+};
+
+FastZipWorker.prototype.run = function () {
+    if (this.running || this.isFinished) {
+        return;
+    }
+    this.running = true;
+    if (this.options._nodeStream) {
+        this.runChunked();
+    } else {
+        this.runBuffered();
+    }
+};
+
+FastZipWorker.prototype.runChunked = function () {
+    var self = this;
+    var chain = Promise.resolve();
+
+    this.entries.forEach(function (entry, index) {
+        chain = chain.then(function () {
+            return self.processEntryChunked(entry, index);
+        });
+    });
+
+    chain.then(function () {
+        return self.emitCentralDirectory();
+    }).then(function () {
+        self.end();
+    })["catch"](function (error) {
+        self.error(error);
+    });
+};
+
+FastZipWorker.prototype.runBuffered = function () {
+    var self = this;
+    var chain = Promise.resolve();
+
+    this.entries.forEach(function (entry, index) {
+        chain = chain.then(function () {
+            return self.buildEntry(entry, index).then(function (built) {
+                self.outputParts.push(built.localHeader, built.data);
+            });
+        });
+    });
+
+    chain.then(function () {
+        var centralLength = 0;
+        self.dirRecords.forEach(function (record) {
+            centralLength += record.length;
+            self.outputParts.push(record);
+        });
+        var endRecord = ZipFileWorker.generateCentralDirectoryEnd(
+            self.dirRecords.length,
+            centralLength,
+            self.offset,
+            self.zipComment,
+            self.encodeFileName
+        );
+        self.outputParts.push(binaryStringToBuffer(endRecord));
+        var archive = Buffer.concat(self.outputParts);
+        self.outputParts = [];
+        self.dirRecords = [];
+        self.push({data: archive, meta: {currentFile: null, percent: 100}});
+        self.end();
+    })["catch"](function (error) {
+        self.error(error);
+    });
+};
+
+module.exports = FastZipWorker;
+
+},{"../compressedObject":2,"../compressions":3,"../crc32":4,"../stream/GenericWorker":29,"../utf8":32,"../utils":33,"./ZipFileWorker":9,"pako":39}],9:[function(require,module,exports){
 "use strict";
 
 var utils = require("../utils");
@@ -949,12 +1322,43 @@ ZipFileWorker.prototype.lock = function () {
 };
 
 module.exports = ZipFileWorker;
+ZipFileWorker.generateZipParts = generateZipParts;
+ZipFileWorker.generateDataDescriptors = generateDataDescriptors;
+ZipFileWorker.generateCentralDirectoryEnd = generateCentralDirectoryEnd;
 
-},{"../crc32":4,"../signature":23,"../stream/GenericWorker":28,"../utf8":31,"../utils":32}],9:[function(require,module,exports){
+},{"../crc32":4,"../signature":24,"../stream/GenericWorker":29,"../utf8":32,"../utils":33}],10:[function(require,module,exports){
 "use strict";
 
 var compressions = require("../compressions");
 var ZipFileWorker = require("./ZipFileWorker");
+var FastZipWorker = require("./FastZipWorker");
+var GenericWorker = require("../stream/GenericWorker");
+var nodejsUtils = require("../nodejsUtils");
+var utf8 = require("../utf8");
+
+var ZIP_EPOCH = Date.UTC(1980, 0, 1, 0, 0, 0);
+
+function compareUtf8Names(left, right) {
+    var leftBytes = utf8.utf8encode(left);
+    var rightBytes = utf8.utf8encode(right);
+    var length = Math.min(leftBytes.length, rightBytes.length);
+    for (var index = 0; index < length; index += 1) {
+        if (leftBytes[index] !== rightBytes[index]) {
+            return leftBytes[index] - rightBytes[index];
+        }
+    }
+    return leftBytes.length - rightBytes.length;
+}
+
+function getReproducibleDate(options) {
+    if (options.reproducibleDate) {
+        return new Date(options.reproducibleDate);
+    }
+    if (options.reproducible && typeof options.reproducible === "object" && options.reproducible.date) {
+        return new Date(options.reproducible.date);
+    }
+    return new Date(ZIP_EPOCH);
+}
 
 /**
  * Find the compression to use.
@@ -980,15 +1384,36 @@ var getCompression = function (fileCompression, zipCompression) {
  */
 exports.generateWorker = function (zip, options, comment) {
 
+    var entries = [];
+    zip.forEach(function (relativePath, file) {
+        entries.push({relativePath: relativePath, file: file});
+    });
+    var reproducible = Boolean(options.reproducible);
+    var reproducibleDate = reproducible ? getReproducibleDate(options) : null;
+    if (reproducible) {
+        entries.sort(function (left, right) {
+            return compareUtf8Names(left.relativePath, right.relativePath);
+        });
+    }
+
+    if (options.reproducible && nodejsUtils.isNode && canUseFastPath(zip)) {
+        var fastWorker = new FastZipWorker(zip, options, comment);
+        fastWorker.entriesCount = fastWorker.entries.length;
+        return fastWorker;
+    }
+
     var zipFileWorker = new ZipFileWorker(options.streamFiles, comment, options.platform, options.encodeFileName);
     var entriesCount = 0;
     try {
 
-        zip.forEach(function (relativePath, file) {
+        entries.forEach(function (entry) {
+            var relativePath = entry.relativePath;
+            var file = entry.file;
             entriesCount++;
             var compression = getCompression(file.options.compression, options.compression);
             var compressionOptions = file.options.compressionOptions || options.compressionOptions || {};
-            var dir = file.dir, date = file.date;
+            var dir = file.dir;
+            var date = reproducible ? reproducibleDate : file.date;
 
             file._compressWorker(compression, compressionOptions)
                 .withStreamInfo("file", {
@@ -1009,7 +1434,22 @@ exports.generateWorker = function (zip, options, comment) {
     return zipFileWorker;
 };
 
-},{"../compressions":3,"./ZipFileWorker":8}],10:[function(require,module,exports){
+function canUseFastPath(zip) {
+    var supported = true;
+    zip.forEach(function (relativePath, file) {
+        if (!supported) {
+            return;
+        }
+        // Node stream inputs and arbitrary worker chains keep the proven
+        // streaming pipeline until the fast path learns their lifecycle.
+        if (file._data instanceof GenericWorker) {
+            supported = false;
+        }
+    });
+    return supported;
+}
+
+},{"../compressions":3,"../nodejsUtils":15,"../stream/GenericWorker":29,"../utf8":32,"./FastZipWorker":8,"./ZipFileWorker":9}],11:[function(require,module,exports){
 "use strict";
 
 /**
@@ -1064,9 +1504,17 @@ JSZip.loadAsync = function (content, options) {
 };
 
 JSZip.external = require("./external");
+
+if (typeof process !== "undefined" && process.versions && process.versions.node) {
+    JSZip.prototype.writeExportFile = function (filePath, options) {
+        var nodeRequire = require;
+        return nodeRequire("./nodejs/exportToFile").writeExportFile(this, filePath, options);
+    };
+}
+
 module.exports = JSZip;
 
-},{"./defaults":5,"./external":6,"./load":11,"./object":15,"./support":30}],11:[function(require,module,exports){
+},{"./defaults":5,"./external":6,"./load":12,"./object":16,"./support":31}],12:[function(require,module,exports){
 "use strict";
 var utils = require("./utils");
 var external = require("./external");
@@ -1156,7 +1604,7 @@ module.exports = function (data, options) {
         });
 };
 
-},{"./external":6,"./nodejsUtils":14,"./stream/Crc32Probe":25,"./utf8":31,"./utils":32,"./zipEntries":33}],12:[function(require,module,exports){
+},{"./external":6,"./nodejsUtils":15,"./stream/Crc32Probe":26,"./utf8":32,"./utils":33,"./zipEntries":34}],13:[function(require,module,exports){
 "use strict";
 
 var utils = require("../utils");
@@ -1232,7 +1680,7 @@ NodejsStreamInputAdapter.prototype.resume = function () {
 
 module.exports = NodejsStreamInputAdapter;
 
-},{"../stream/GenericWorker":28,"../utils":32}],13:[function(require,module,exports){
+},{"../stream/GenericWorker":29,"../utils":33}],14:[function(require,module,exports){
 "use strict";
 
 var Readable = require("readable-stream").Readable;
@@ -1276,7 +1724,7 @@ NodejsStreamOutputAdapter.prototype._read = function() {
 
 module.exports = NodejsStreamOutputAdapter;
 
-},{"../utils":32,"readable-stream":16}],14:[function(require,module,exports){
+},{"../utils":33,"readable-stream":17}],15:[function(require,module,exports){
 "use strict";
 
 module.exports = {
@@ -1335,7 +1783,7 @@ module.exports = {
     }
 };
 
-},{}],15:[function(require,module,exports){
+},{}],16:[function(require,module,exports){
 "use strict";
 var utf8 = require("./utf8");
 var utils = require("./utils");
@@ -1368,7 +1816,7 @@ var fileAdd = function(name, data, originalOptions) {
      */
 
     var o = utils.extend(originalOptions || {}, defaults);
-    o.date = o.date || new Date();
+
     if (o.compression !== null) {
         o.compression = o.compression.toUpperCase();
     }
@@ -1389,8 +1837,18 @@ var fileAdd = function(name, data, originalOptions) {
     if (o.dir) {
         name = forceTrailingSlash(name);
     }
-    if (o.createFolders && (parent = parentFolder(name))) {
-        folderAdd.call(this, parent, true);
+
+    if (!o.date || o.createFolders) {
+        parent = parentFolder(name);
+    }
+
+    if (!o.date) {
+        var parentEntry = parent && this.files[forceTrailingSlash(parent)];
+        o.date = parentEntry ? parentEntry.date : new Date();
+    }
+
+    if (o.createFolders && parent) {
+        folderAdd.call(this, parent, true, o.date);
     }
 
     var isUnicodeString = dataType === "string" && o.binary === false && o.base64 === false;
@@ -1472,9 +1930,10 @@ var forceTrailingSlash = function(path) {
  * @param {string} name the folder's name
  * @param {boolean=} [createFolders] If true, automatically create sub
  *  folders. Defaults to false.
+ * @param {Date} [date] date of folder
  * @return {Object} the new folder.
  */
-var folderAdd = function(name, createFolders) {
+var folderAdd = function(name, createFolders, date) {
     createFolders = (typeof createFolders !== "undefined") ? createFolders : defaults.createFolders;
 
     name = forceTrailingSlash(name);
@@ -1483,7 +1942,8 @@ var folderAdd = function(name, createFolders) {
     if (!this.files[name]) {
         fileAdd.call(this, name, null, {
             dir: true,
-            createFolders: createFolders
+            createFolders: createFolders,
+            date: date
         });
     }
     return this.files[name];
@@ -1716,12 +2176,13 @@ var out = {
         if (!options.type) {
             options.type = "nodebuffer";
         }
+        options._nodeStream = true;
         return this.generateInternalStream(options).toNodejsStream(onUpdate);
     }
 };
 module.exports = out;
 
-},{"./compressedObject":2,"./defaults":5,"./generate":9,"./nodejs/NodejsStreamInputAdapter":12,"./nodejsUtils":14,"./stream/GenericWorker":28,"./stream/StreamHelper":29,"./utf8":31,"./utils":32,"./zipObject":35}],16:[function(require,module,exports){
+},{"./compressedObject":2,"./defaults":5,"./generate":10,"./nodejs/NodejsStreamInputAdapter":13,"./nodejsUtils":15,"./stream/GenericWorker":29,"./stream/StreamHelper":30,"./utf8":32,"./utils":33,"./zipObject":36}],17:[function(require,module,exports){
 "use strict";
 /*
  * This file is used by module bundlers (browserify/webpack/etc) when
@@ -1733,7 +2194,7 @@ module.exports = out;
  */
 module.exports = require("stream");
 
-},{"stream":undefined}],17:[function(require,module,exports){
+},{"stream":undefined}],18:[function(require,module,exports){
 "use strict";
 var DataReader = require("./DataReader");
 var utils = require("../utils");
@@ -1792,7 +2253,7 @@ ArrayReader.prototype.readData = function(size) {
 };
 module.exports = ArrayReader;
 
-},{"../utils":32,"./DataReader":18}],18:[function(require,module,exports){
+},{"../utils":33,"./DataReader":19}],19:[function(require,module,exports){
 "use strict";
 var utils = require("../utils");
 
@@ -1910,7 +2371,7 @@ DataReader.prototype = {
 };
 module.exports = DataReader;
 
-},{"../utils":32}],19:[function(require,module,exports){
+},{"../utils":33}],20:[function(require,module,exports){
 "use strict";
 var Uint8ArrayReader = require("./Uint8ArrayReader");
 var utils = require("../utils");
@@ -1931,7 +2392,7 @@ NodeBufferReader.prototype.readData = function(size) {
 };
 module.exports = NodeBufferReader;
 
-},{"../utils":32,"./Uint8ArrayReader":21}],20:[function(require,module,exports){
+},{"../utils":33,"./Uint8ArrayReader":22}],21:[function(require,module,exports){
 "use strict";
 var DataReader = require("./DataReader");
 var utils = require("../utils");
@@ -1971,7 +2432,7 @@ StringReader.prototype.readData = function(size) {
 };
 module.exports = StringReader;
 
-},{"../utils":32,"./DataReader":18}],21:[function(require,module,exports){
+},{"../utils":33,"./DataReader":19}],22:[function(require,module,exports){
 "use strict";
 var ArrayReader = require("./ArrayReader");
 var utils = require("../utils");
@@ -1995,7 +2456,7 @@ Uint8ArrayReader.prototype.readData = function(size) {
 };
 module.exports = Uint8ArrayReader;
 
-},{"../utils":32,"./ArrayReader":17}],22:[function(require,module,exports){
+},{"../utils":33,"./ArrayReader":18}],23:[function(require,module,exports){
 "use strict";
 
 var utils = require("../utils");
@@ -2025,7 +2486,7 @@ module.exports = function (data) {
     return new ArrayReader(utils.transformTo("array", data));
 };
 
-},{"../support":30,"../utils":32,"./ArrayReader":17,"./NodeBufferReader":19,"./StringReader":20,"./Uint8ArrayReader":21}],23:[function(require,module,exports){
+},{"../support":31,"../utils":33,"./ArrayReader":18,"./NodeBufferReader":20,"./StringReader":21,"./Uint8ArrayReader":22}],24:[function(require,module,exports){
 "use strict";
 exports.LOCAL_FILE_HEADER = "PK\x03\x04";
 exports.CENTRAL_FILE_HEADER = "PK\x01\x02";
@@ -2034,7 +2495,7 @@ exports.ZIP64_CENTRAL_DIRECTORY_LOCATOR = "PK\x06\x07";
 exports.ZIP64_CENTRAL_DIRECTORY_END = "PK\x06\x06";
 exports.DATA_DESCRIPTOR = "PK\x07\x08";
 
-},{}],24:[function(require,module,exports){
+},{}],25:[function(require,module,exports){
 "use strict";
 
 var GenericWorker = require("./GenericWorker");
@@ -2062,7 +2523,7 @@ ConvertWorker.prototype.processChunk = function (chunk) {
 };
 module.exports = ConvertWorker;
 
-},{"../utils":32,"./GenericWorker":28}],25:[function(require,module,exports){
+},{"../utils":33,"./GenericWorker":29}],26:[function(require,module,exports){
 "use strict";
 
 var GenericWorker = require("./GenericWorker");
@@ -2088,7 +2549,7 @@ Crc32Probe.prototype.processChunk = function (chunk) {
 };
 module.exports = Crc32Probe;
 
-},{"../crc32":4,"../utils":32,"./GenericWorker":28}],26:[function(require,module,exports){
+},{"../crc32":4,"../utils":33,"./GenericWorker":29}],27:[function(require,module,exports){
 "use strict";
 
 var utils = require("../utils");
@@ -2119,7 +2580,7 @@ DataLengthProbe.prototype.processChunk = function (chunk) {
 module.exports = DataLengthProbe;
 
 
-},{"../utils":32,"./GenericWorker":28}],27:[function(require,module,exports){
+},{"../utils":33,"./GenericWorker":29}],28:[function(require,module,exports){
 "use strict";
 
 var utils = require("../utils");
@@ -2237,7 +2698,7 @@ DataWorker.prototype._tick = function() {
 
 module.exports = DataWorker;
 
-},{"../utils":32,"./GenericWorker":28}],28:[function(require,module,exports){
+},{"../utils":33,"./GenericWorker":29}],29:[function(require,module,exports){
 "use strict";
 
 /**
@@ -2502,7 +2963,7 @@ GenericWorker.prototype = {
 
 module.exports = GenericWorker;
 
-},{}],29:[function(require,module,exports){
+},{}],30:[function(require,module,exports){
 "use strict";
 
 var utils = require("../utils");
@@ -2718,7 +3179,7 @@ StreamHelper.prototype = {
 
 module.exports = StreamHelper;
 
-},{"../base64":1,"../external":6,"../nodejs/NodejsStreamOutputAdapter":13,"../support":30,"../utils":32,"./ConvertWorker":24,"./GenericWorker":28}],30:[function(require,module,exports){
+},{"../base64":1,"../external":6,"../nodejs/NodejsStreamOutputAdapter":14,"../support":31,"../utils":33,"./ConvertWorker":25,"./GenericWorker":29}],31:[function(require,module,exports){
 "use strict";
 
 exports.base64 = true;
@@ -2758,7 +3219,7 @@ try {
     exports.nodestream = false;
 }
 
-},{"readable-stream":16}],31:[function(require,module,exports){
+},{"readable-stream":17}],32:[function(require,module,exports){
 "use strict";
 
 var utils = require("./utils");
@@ -3035,7 +3496,7 @@ Utf8EncodeWorker.prototype.processChunk = function (chunk) {
 };
 exports.Utf8EncodeWorker = Utf8EncodeWorker;
 
-},{"./nodejsUtils":14,"./stream/GenericWorker":28,"./support":30,"./utils":32}],32:[function(require,module,exports){
+},{"./nodejsUtils":15,"./stream/GenericWorker":29,"./support":31,"./utils":33}],33:[function(require,module,exports){
 "use strict";
 
 var support = require("./support");
@@ -3547,7 +4008,7 @@ exports.prepareContent = function(name, inputData, isBinary, isOptimizedBinarySt
     });
 };
 
-},{"./base64":1,"./external":6,"./nodejsUtils":14,"./support":30,"setimmediate":54}],33:[function(require,module,exports){
+},{"./base64":1,"./external":6,"./nodejsUtils":15,"./support":31,"setimmediate":55}],34:[function(require,module,exports){
 "use strict";
 var readerFor = require("./reader/readerFor");
 var utils = require("./utils");
@@ -3810,7 +4271,7 @@ ZipEntries.prototype = {
 // }}} end of ZipEntries
 module.exports = ZipEntries;
 
-},{"./reader/readerFor":22,"./signature":23,"./support":30,"./utils":32,"./zipEntry":34}],34:[function(require,module,exports){
+},{"./reader/readerFor":23,"./signature":24,"./support":31,"./utils":33,"./zipEntry":35}],35:[function(require,module,exports){
 "use strict";
 var readerFor = require("./reader/readerFor");
 var utils = require("./utils");
@@ -4105,7 +4566,7 @@ ZipEntry.prototype = {
 };
 module.exports = ZipEntry;
 
-},{"./compressedObject":2,"./compressions":3,"./crc32":4,"./reader/readerFor":22,"./support":30,"./utf8":31,"./utils":32}],35:[function(require,module,exports){
+},{"./compressedObject":2,"./compressions":3,"./crc32":4,"./reader/readerFor":23,"./support":31,"./utf8":32,"./utils":33}],36:[function(require,module,exports){
 "use strict";
 
 var StreamHelper = require("./stream/StreamHelper");
@@ -4240,7 +4701,7 @@ for(var i = 0; i < removedMethods.length; i++) {
 }
 module.exports = ZipObject;
 
-},{"./compressedObject":2,"./stream/DataWorker":27,"./stream/GenericWorker":28,"./stream/StreamHelper":29,"./utf8":31}],36:[function(require,module,exports){
+},{"./compressedObject":2,"./stream/DataWorker":28,"./stream/GenericWorker":29,"./stream/StreamHelper":30,"./utf8":32}],37:[function(require,module,exports){
 (function (global){
 'use strict';
 var Mutation = global.MutationObserver || global.WebKitMutationObserver;
@@ -4313,7 +4774,7 @@ function immediate(task) {
 }
 
 }).call(this,typeof global !== "undefined" ? global : typeof self !== "undefined" ? self : typeof window !== "undefined" ? window : {})
-},{}],37:[function(require,module,exports){
+},{}],38:[function(require,module,exports){
 'use strict';
 var immediate = require('immediate');
 
@@ -4588,7 +5049,7 @@ function race(iterable) {
   }
 }
 
-},{"immediate":36}],38:[function(require,module,exports){
+},{"immediate":37}],39:[function(require,module,exports){
 // Top level file is just a mixin of submodules & constants
 'use strict';
 
@@ -4604,7 +5065,7 @@ assign(pako, deflate, inflate, constants);
 
 module.exports = pako;
 
-},{"./lib/deflate":39,"./lib/inflate":40,"./lib/utils/common":41,"./lib/zlib/constants":44}],39:[function(require,module,exports){
+},{"./lib/deflate":40,"./lib/inflate":41,"./lib/utils/common":42,"./lib/zlib/constants":45}],40:[function(require,module,exports){
 'use strict';
 
 
@@ -5006,7 +5467,7 @@ exports.deflate = deflate;
 exports.deflateRaw = deflateRaw;
 exports.gzip = gzip;
 
-},{"./utils/common":41,"./utils/strings":42,"./zlib/deflate":46,"./zlib/messages":51,"./zlib/zstream":53}],40:[function(require,module,exports){
+},{"./utils/common":42,"./utils/strings":43,"./zlib/deflate":47,"./zlib/messages":52,"./zlib/zstream":54}],41:[function(require,module,exports){
 'use strict';
 
 
@@ -5426,7 +5887,7 @@ exports.inflate = inflate;
 exports.inflateRaw = inflateRaw;
 exports.ungzip  = inflate;
 
-},{"./utils/common":41,"./utils/strings":42,"./zlib/constants":44,"./zlib/gzheader":47,"./zlib/inflate":49,"./zlib/messages":51,"./zlib/zstream":53}],41:[function(require,module,exports){
+},{"./utils/common":42,"./utils/strings":43,"./zlib/constants":45,"./zlib/gzheader":48,"./zlib/inflate":50,"./zlib/messages":52,"./zlib/zstream":54}],42:[function(require,module,exports){
 'use strict';
 
 
@@ -5530,7 +5991,7 @@ exports.setTyped = function (on) {
 
 exports.setTyped(TYPED_OK);
 
-},{}],42:[function(require,module,exports){
+},{}],43:[function(require,module,exports){
 // String encode/decode helpers
 'use strict';
 
@@ -5717,7 +6178,7 @@ exports.utf8border = function (buf, max) {
   return (pos + _utf8len[buf[pos]] > max) ? pos : max;
 };
 
-},{"./common":41}],43:[function(require,module,exports){
+},{"./common":42}],44:[function(require,module,exports){
 'use strict';
 
 // Note: adler32 takes 12% for level 0 and 2% for level 6.
@@ -5770,7 +6231,7 @@ function adler32(adler, buf, len, pos) {
 
 module.exports = adler32;
 
-},{}],44:[function(require,module,exports){
+},{}],45:[function(require,module,exports){
 'use strict';
 
 // (C) 1995-2013 Jean-loup Gailly and Mark Adler
@@ -5840,7 +6301,7 @@ module.exports = {
   //Z_NULL:                 null // Use -1 or null inline, depending on var type
 };
 
-},{}],45:[function(require,module,exports){
+},{}],46:[function(require,module,exports){
 'use strict';
 
 // Note: we can't get significant speed boost here.
@@ -5901,7 +6362,7 @@ function crc32(crc, buf, len, pos) {
 
 module.exports = crc32;
 
-},{}],46:[function(require,module,exports){
+},{}],47:[function(require,module,exports){
 'use strict';
 
 // (C) 1995-2013 Jean-loup Gailly and Mark Adler
@@ -7777,7 +8238,7 @@ exports.deflatePrime = deflatePrime;
 exports.deflateTune = deflateTune;
 */
 
-},{"../utils/common":41,"./adler32":43,"./crc32":45,"./messages":51,"./trees":52}],47:[function(require,module,exports){
+},{"../utils/common":42,"./adler32":44,"./crc32":46,"./messages":52,"./trees":53}],48:[function(require,module,exports){
 'use strict';
 
 // (C) 1995-2013 Jean-loup Gailly and Mark Adler
@@ -7837,7 +8298,7 @@ function GZheader() {
 
 module.exports = GZheader;
 
-},{}],48:[function(require,module,exports){
+},{}],49:[function(require,module,exports){
 'use strict';
 
 // (C) 1995-2013 Jean-loup Gailly and Mark Adler
@@ -8184,7 +8645,7 @@ module.exports = function inflate_fast(strm, start) {
   return;
 };
 
-},{}],49:[function(require,module,exports){
+},{}],50:[function(require,module,exports){
 'use strict';
 
 // (C) 1995-2013 Jean-loup Gailly and Mark Adler
@@ -9742,7 +10203,7 @@ exports.inflateSyncPoint = inflateSyncPoint;
 exports.inflateUndermine = inflateUndermine;
 */
 
-},{"../utils/common":41,"./adler32":43,"./crc32":45,"./inffast":48,"./inftrees":50}],50:[function(require,module,exports){
+},{"../utils/common":42,"./adler32":44,"./crc32":46,"./inffast":49,"./inftrees":51}],51:[function(require,module,exports){
 'use strict';
 
 // (C) 1995-2013 Jean-loup Gailly and Mark Adler
@@ -10087,7 +10548,7 @@ module.exports = function inflate_table(type, lens, lens_index, codes, table, ta
   return 0;
 };
 
-},{"../utils/common":41}],51:[function(require,module,exports){
+},{"../utils/common":42}],52:[function(require,module,exports){
 'use strict';
 
 // (C) 1995-2013 Jean-loup Gailly and Mark Adler
@@ -10121,7 +10582,7 @@ module.exports = {
   '-6':   'incompatible version' /* Z_VERSION_ERROR (-6) */
 };
 
-},{}],52:[function(require,module,exports){
+},{}],53:[function(require,module,exports){
 'use strict';
 
 // (C) 1995-2013 Jean-loup Gailly and Mark Adler
@@ -11343,7 +11804,7 @@ exports._tr_flush_block  = _tr_flush_block;
 exports._tr_tally = _tr_tally;
 exports._tr_align = _tr_align;
 
-},{"../utils/common":41}],53:[function(require,module,exports){
+},{"../utils/common":42}],54:[function(require,module,exports){
 'use strict';
 
 // (C) 1995-2013 Jean-loup Gailly and Mark Adler
@@ -11392,7 +11853,7 @@ function ZStream() {
 
 module.exports = ZStream;
 
-},{}],54:[function(require,module,exports){
+},{}],55:[function(require,module,exports){
 (function (global){
 (function (global, undefined) {
     "use strict";
@@ -11582,5 +12043,5 @@ module.exports = ZStream;
 }(typeof self === "undefined" ? typeof global === "undefined" ? this : global : self));
 
 }).call(this,typeof global !== "undefined" ? global : typeof self !== "undefined" ? self : typeof window !== "undefined" ? window : {})
-},{}]},{},[10])(10)
+},{}]},{},[11])(11)
 });

@@ -23,6 +23,26 @@ interface CompressionOptions {
     level: number;
 }
 
+interface ReproducibleOptions {
+    /**
+     * Fixed timestamp used for every entry. Defaults to the ZIP epoch
+     * (1980-01-01T00:00:00Z).
+     */
+    date?: Date | string | number;
+    /**
+     * Sort entries by UTF-8 path before writing. Defaults to true when
+     * `reproducible` is enabled.
+     */
+    sort?: boolean;
+}
+
+interface ExportFileResult {
+    filePath: string;
+    size: number;
+    sha256: string;
+    entries: number;
+}
+
 interface InputByType {
     base64: string;
     string: string;
@@ -160,6 +180,15 @@ declare namespace JSZip {
         streamFiles?: boolean;
         /** DOS (default) or UNIX */
         platform?: 'DOS' | 'UNIX';
+        /**
+         * Produce a byte-stable archive: sort entries by UTF-8 path and use
+         * a fixed timestamp for every entry.
+         */
+        reproducible?: boolean | ReproducibleOptions;
+        /**
+         * Fixed timestamp used when `reproducible` is `true`.
+         */
+        reproducibleDate?: Date | string | number;
     }
 
     interface JSZipLoadOptions {
@@ -305,6 +334,19 @@ interface JSZip {
      * @return A Node.js `ReadableStream`
      */
     generateNodeStream(options?: JSZip.JSZipGeneratorOptions<'nodebuffer'>, onUpdate?: JSZip.OnUpdateCallback): NodeJS.ReadableStream;
+
+    /**
+     * Node.js only: write the archive directly to a file with bounded
+     * buffering and return its size and SHA-256 digest.
+     */
+    writeExportFile(
+        filePath: string,
+        options?: JSZip.JSZipGeneratorOptions<'nodebuffer'> & {
+            reproducible?: boolean | ReproducibleOptions;
+            reproducibleDate?: Date | string | number;
+            sync?: boolean;
+        }
+    ): Promise<ExportFileResult>;
 
     /**
      * Generates the complete zip file with the internal stream implementation

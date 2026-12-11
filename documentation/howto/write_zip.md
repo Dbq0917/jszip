@@ -113,4 +113,35 @@ zip
 });
 ```
 
+#### Reproducible archives
+
+The default entry timestamp is the time the entry is added, so two exports made at different times do not have the same SHA-256. For acceptance packages that must be byte-identical, enable `reproducible`:
+
+```js
+const zip = new JSZip();
+zip.file("images/0001.jpg", imageBuffer, {compression: "DEFLATE"});
+
+const archive = await zip.generateAsync({
+    type: "nodebuffer",
+    compression: "DEFLATE",
+    compressionOptions: {level: 9},
+    reproducible: true
+});
+
+fs.writeFileSync("batch.zip", archive);
+```
+
+`reproducible` sorts entries by UTF-8 path and normalizes every timestamp to the ZIP epoch (`1980-01-01T00:00:00Z`). Use `reproducibleDate` to choose another fixed timestamp. Compression level and all file bytes remain part of the archive, so the same inputs and options always produce the same hash.
+
+For large batches on a memory-constrained Node host, `writeExportFile` writes the archive directly to disk and returns its size and SHA-256:
+
+```js
+const result = await zip.writeExportFile("/tmp/batch.zip", {
+    compression: "DEFLATE",
+    compressionOptions: {level: 9},
+    reproducible: true
+});
+console.log(result.size, result.sha256);
+```
+
 

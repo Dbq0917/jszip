@@ -363,3 +363,41 @@ JSZipTestUtils.testZipFile("generate with promises as files", "ref/all.zip", fun
             done();
         })["catch"](JSZipTestUtils.assertNoError);
 });
+
+QUnit.test("reproducible generation sorts entries and fixes timestamps", function (assert) {
+    var done = assert.async();
+    var fixedEpoch = Date.UTC(1980, 0, 1, 0, 0, 0);
+
+    function buildZip() {
+        var zip = new JSZip();
+        zip.file("b.txt", "b");
+        zip.file("a.txt", "a", {date: new Date("2001-01-01T00:00:00Z")});
+        zip.file("dir/c.txt", "c");
+        return zip;
+    }
+
+    var options = {
+        type: "uint8array",
+        compression: "DEFLATE",
+        compressionOptions: {level: 9},
+        reproducible: true
+    };
+
+    Promise.all([
+        buildZip().generateAsync(options),
+        buildZip().generateAsync(options)
+    ]).then(function (archives) {
+        assert.equal(JSZipTestUtils.toString(archives[0]), JSZipTestUtils.toString(archives[1]),
+            "two reproducible archives are byte-identical");
+        return JSZip.loadAsync(archives[0], {checkCRC32: true});
+    }).then(function (reloaded) {
+        ["a.txt", "b.txt", "dir/c.txt"].forEach(function (name) {
+            assert.equal(reloaded.file(name).date.getTime(), fixedEpoch, name + " uses the fixed ZIP epoch");
+        });
+        var fileNames = Object.keys(reloaded.files).filter(function (name) {
+            return !reloaded.files[name].dir;
+        });
+        assert.deepEqual(fileNames, ["a.txt", "b.txt", "dir/c.txt"], "entries are emitted in UTF-8 path order");
+        done();
+    })["catch"](JSZipTestUtils.assertNoError);
+});

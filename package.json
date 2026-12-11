@@ -10,6 +10,10 @@
     "benchmark": "npm run benchmark-node && npm run benchmark-browser",
     "benchmark-node": "node test/benchmark/node.js",
     "benchmark-browser": "node test/run.js --benchmark",
+    "verify:contract": "node task-verify/acceptance.mjs",
+    "verify:size": "node task-verify/bench-size.mjs --strict",
+    "verify:memory": "node task-verify/memory-bench.mjs --strict",
+    "verify:all": "bash task-verify/run-checks.sh",
     "lint": "eslint ."
   },
   "contributors": [
